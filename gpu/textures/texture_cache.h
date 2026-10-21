@@ -364,6 +364,9 @@ private:
     u64 trigger_gc_memory = 0;
     u64 pressure_gc_memory = 0;
     u64 critical_gc_memory = 0;
+    /// The marks of UpdateMemoryBudget (taken at start): the live budget can only lower them.
+    u64 start_pressure_gc_memory = 0;
+    u64 start_critical_gc_memory = 0;
     u64 gc_second = 0;
     std::array<u64, 64> gc_tick_at_second{}; ///< gc_tick at each of the last 64 seconds
     u64 gc_evictions = 0, gc_downloads = 0;  ///< since the last pressure report

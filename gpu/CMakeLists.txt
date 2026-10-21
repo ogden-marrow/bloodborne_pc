@@ -238,6 +238,9 @@ if (WIN32)
 endif()
 
 # Explicit test targets; neither launches the game nor needs a Vulkan device.
+add_executable(vram-manager-test EXCLUDE_FROM_ALL ../tests/test_vram_manager.cpp)
+target_compile_options(vram-manager-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+target_include_directories(vram-manager-test PRIVATE ..)
 add_executable(motion-history-test EXCLUDE_FROM_ALL ../tests/test_motion_history.cpp)
 target_compile_options(motion-history-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
 target_include_directories(motion-history-test PRIVATE ..)

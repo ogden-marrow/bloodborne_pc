@@ -7,6 +7,8 @@
 //   - buffers of their own for requests over 16 MiB and for deferred ones (used past the
 //     submission, until FreeDeferred), reused for requests of up to 1.5x less.
 // Memory idle for ~30 s is given back; the upload segments keep BB_STAGING_KEEP_MB (512).
+// Device-local (VRAM) scratch keeps 64 MiB and goes after 5 s idle (1 s with VRAM nearly full);
+// BB_STAGING_PRESSURE_TRIM=0 treats it like the rest.
 #pragma once
 
 #include <array>
@@ -78,6 +80,7 @@ private:
     StagingBufferRef FromWhole(u64 size, VideoCore::MemoryType type, bool deferred);
     Segment& NewSegment(Segments& segments, VideoCore::MemoryType type);
     void TrimIdle(VideoCore::MemoryType type);
+    void UpdatePressure();
     void PublishStats() const;
 
     const Instance& instance;
@@ -86,6 +89,10 @@ private:
     std::array<std::vector<Whole>, NumTypes> wholes;
     u64 keep_segments = 0; ///< upload segments never given back
     u64 frame = 0;
+    bool vram_tight = false;     ///< VRAM within 640 MiB of the driver's budget
+    u64 frames_per_second = 60;  ///< measured, for the idle times of device-local memory
+    u64 second_start_frame = 0;
+    u64 second_start_time = 0;   ///< steady seconds
 };
 
 } // namespace Vulkan
