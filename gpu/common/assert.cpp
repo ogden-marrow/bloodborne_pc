@@ -19,11 +19,15 @@ void assert_fail_impl() {
         }
     }
     std::fflush(stdout);
-    // The calls that led here (module+offset: addr2line -e out/gpu/libbbgpu.so).
-    void* frames[48];
-    const int depth = backtrace(frames, 48);
-    std::fputs("Assertion call stack:\n", stderr);
-    backtrace_symbols_fd(frames, depth, STDERR_FILENO);
+    // bbport: say where it failed (the call stack of the asserting thread) and flush every open log
+    // (BB_MEM_TRACE, BB_FRAME_LOG): a crash names its own site, no debugger needed.
+    {
+        void* frames[40];
+        const int count = backtrace(frames, 40);
+        std::fputs("STOP: assertion call stack:\n", stderr);
+        backtrace_symbols_fd(frames, count, STDERR_FILENO);
+    }
+    std::fflush(nullptr);
     std::fputs("STOP: GPU library assertion failed (see GPU log above)\n", stderr);
     std::_Exit(23);
 }

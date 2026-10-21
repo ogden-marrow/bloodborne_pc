@@ -21,6 +21,7 @@
 #include "upscale/vk_frame_generation.h"
 #include "upscale/vk_temporal_upscaler.h"
 #include "render/rasterizer.h"
+#include "vulkan/alloc_tiers.h"
 #include "vulkan/platform.h"
 
 namespace Vulkan {
@@ -161,10 +162,23 @@ void Presenter::RecreateFrame(Frame& frame, u32 width, u32 height) {
         .flags = VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT,
         .usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
     };
+    // bbport: within the budget first, then without it (never fail while memory remains).
+    VmaAllocationCreateInfo no_budget = alloc_info;
+    no_budget.flags &= ~VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT;
     VkImage image{};
-    const VkResult result = vmaCreateImage(instance.GetAllocator(), &image_info, &alloc_info,
-                                           &image, &frame.allocation, nullptr);
-    Check<"allocate a frame image">(vk::Result(result));
+    const auto outcome = Vulkan::AllocateInTiers<VkResult>(
+        VK_ERROR_OUT_OF_DEVICE_MEMORY,
+        {
+            [&] {
+                return vmaCreateImage(instance.GetAllocator(), &image_info, &alloc_info, &image,
+                                      &frame.allocation, nullptr);
+            },
+            [&] {
+                return vmaCreateImage(instance.GetAllocator(), &image_info, &no_budget, &image,
+                                      &frame.allocation, nullptr);
+            },
+        });
+    Check<"allocate a frame image">(vk::Result(outcome.result));
     frame.image = image;
     frame.image_view = Check<"create a frame view">(device.createImageView({
         .image = frame.image,
@@ -424,10 +438,23 @@ void Presenter::EncodeInterpolated(Frame* frame, vk::Image image, vk::Format for
             .flags = VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT,
             .usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
         };
+        VmaAllocationCreateInfo no_budget = alloc_info;
+        no_budget.flags &= ~VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT;
         VkImage created{};
-        if (vmaCreateImage(instance.GetAllocator(), &image_info, &alloc_info, &created,
-                           &frame->interp_allocation, nullptr) != VK_SUCCESS) {
-            return;
+        const auto outcome = Vulkan::AllocateInTiers<VkResult>(
+            VK_ERROR_OUT_OF_DEVICE_MEMORY,
+            {
+                [&] {
+                    return vmaCreateImage(instance.GetAllocator(), &image_info, &alloc_info,
+                                          &created, &frame->interp_allocation, nullptr);
+                },
+                [&] {
+                    return vmaCreateImage(instance.GetAllocator(), &image_info, &no_budget,
+                                          &created, &frame->interp_allocation, nullptr);
+                },
+            });
+        if (outcome.result != VK_SUCCESS) {
+            return; // optional frame: skipped, not fatal
         }
         frame->interp_image = created;
         frame->interp_view = Check<"create a frame view">(device.createImageView({
