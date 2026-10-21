@@ -45,6 +45,8 @@ void TextureCache::UpdateMemoryBudget() {
         trigger_gc_memory = 0;
         pressure_gc_memory = DefaultPressureMemory;
         critical_gc_memory = DefaultCriticalMemory;
+        start_pressure_gc_memory = pressure_gc_memory;
+        start_critical_gc_memory = critical_gc_memory;
         return;
     }
     const s64 local = s64(instance.GetTotalMemoryBudget());
@@ -58,6 +60,8 @@ void TextureCache::UpdateMemoryBudget() {
     critical_gc_memory = std::max<u64>(
         std::min(local - threshold * 2 / 10, local - s64(512 * MiB)), DefaultCriticalMemory);
     trigger_gc_memory = u64((local - threshold) / 2);
+    start_pressure_gc_memory = pressure_gc_memory;
+    start_critical_gc_memory = critical_gc_memory;
 }
 
 void TextureCache::ProcessDownloadImages() {
@@ -180,6 +184,19 @@ void TextureCache::GarbageCollectImages() {
             if (budget != 0 && total_used_memory >= budget / 100 * 92 &&
                 vram_short_until.load(std::memory_order_relaxed) < second + 2) {
                 vram_short_until.store(second + 2, std::memory_order_relaxed);
+            }
+            // The marks follow the budget the driver reports now (it falls when the desktop or
+            // another program takes VRAM; the marks of the start sat above it on a 4 GB card and
+            // the critical one was never reached before the allocations failed). They only ever
+            // go down from the start-time ones, and back up when the budget recovers.
+            // BB_GC_LIVE_BUDGET=0 keeps the start-time marks.
+            static const bool live_budget = [] {
+                const char* env = std::getenv("BB_GC_LIVE_BUDGET");
+                return !env || env[0] != '0';
+            }();
+            if (live_budget && budget != 0) {
+                pressure_gc_memory = std::min(start_pressure_gc_memory, budget / 100 * 85);
+                critical_gc_memory = std::min(start_critical_gc_memory, budget / 100 * 95);
             }
         }
         BbStats::coarse_second.store(u32(second), std::memory_order_relaxed);

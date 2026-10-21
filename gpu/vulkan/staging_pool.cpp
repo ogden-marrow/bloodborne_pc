@@ -2,6 +2,7 @@
 #include "vulkan/staging_pool.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <numeric>
@@ -30,6 +31,22 @@ constexpr u64 PrewarmSegments = 8;
 constexpr u64 MinAlignment = 256;
 /// Buffers of their own are made in whole MiB, and a free one serves requests down to 2/3 of it.
 constexpr u64 WholeGranule = MiB;
+
+/// Device-local scratch is VRAM (41 idle 16 MiB segments, 650 MB, were seen on a 4 GB GPU): it
+/// keeps this much, and the rest goes after DeviceIdleSeconds (TightIdleSeconds with VRAM nearly
+/// full, within TightMargin of the driver's budget).
+constexpr u64 DeviceKeepBytes = 64 * MiB;
+constexpr u64 DeviceIdleSeconds = 5;
+constexpr u64 TightIdleSeconds = 1;
+constexpr u64 TightMargin = 640 * MiB;
+
+bool PressureTrim() {
+    static const bool enabled = [] {
+        const char* env = std::getenv("BB_STAGING_PRESSURE_TRIM");
+        return !env || env[0] != '0';
+    }();
+    return enabled;
+}
 
 constexpr bool Mapped(MemoryType type) {
     return type != MemoryType::DeviceLocal;
@@ -160,18 +177,44 @@ void StagingBufferPool::FreeDeferred(const StagingBufferRef& ref) {
 
 void StagingBufferPool::TickFrame() {
     ++frame;
+    UpdatePressure();
     for (u32 type = 0; type < NumTypes; ++type) {
         TrimIdle(MemoryType(type));
     }
     PublishStats();
 }
 
+void StagingBufferPool::UpdatePressure() {
+    // Once a second: the submission rate (a frame here is a guest submission), to turn seconds
+    // into frames.
+    const u64 now = u64(std::chrono::duration_cast<std::chrono::seconds>(
+                            std::chrono::steady_clock::now().time_since_epoch())
+                            .count());
+    if (now != second_start_time) {
+        if (second_start_time != 0 && now - second_start_time <= 2) {
+            frames_per_second = std::max<u64>((frame - second_start_frame) / (now - second_start_time), 1);
+        }
+        second_start_time = now;
+        second_start_frame = frame;
+    }
+    if (PressureTrim() && instance.CanReportMemoryUsage() && !instance.IsIntegrated() &&
+        (frame & 15) == 0) {
+        vram_tight = instance.GetDeviceMemoryUsage() + TightMargin > instance.GetDeviceMemoryBudgetNow();
+    }
+}
+
 void StagingBufferPool::TrimIdle(MemoryType type) {
+    const bool device_trim = PressureTrim() && type == MemoryType::DeviceLocal;
+    const u64 idle_frames =
+        device_trim ? (vram_tight ? TightIdleSeconds : DeviceIdleSeconds) * frames_per_second
+                    : IdleFrames;
     const auto idle = [&](u64 last_frame, u64 last_tick) {
-        return frame - last_frame >= IdleFrames && (last_tick == 0 || scheduler.IsFree(last_tick));
+        return frame - last_frame >= idle_frames && (last_tick == 0 || scheduler.IsFree(last_tick));
     };
     Segments& list = segments[u32(type)];
-    const u64 keep = type == MemoryType::HostUncached ? keep_segments : 0;
+    const u64 keep = type == MemoryType::HostUncached ? keep_segments
+                     : device_trim                   ? DeviceKeepBytes / SegmentSize
+                                                     : 0;
     for (size_t i = list.list.size(); i-- > 0 && list.list.size() > keep;) {
         if (i == list.current || !idle(list.list[i].last_frame, list.list[i].last_tick)) {
             continue;
