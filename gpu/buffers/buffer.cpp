@@ -10,6 +10,7 @@
 #include "bbport_guest_memory.h"
 #include "common/alignment.h"
 #include "common/assert.h"
+#include "vulkan/alloc_tiers.h"
 #include "vulkan/instance.h"
 #include "vulkan/platform.h"
 #include "render/scheduler.h"
@@ -148,8 +149,38 @@ void BufferAllocation::Create(vk::BufferCreateInfo& create_info, MemoryType type
         const VmaAllocationCreateInfo alloc_info = AllocationInfo(type, device_address);
         const VkBufferCreateInfo vk_info = create_info;
         VkBuffer handle{};
-        const VkResult result =
-            vmaCreateBuffer(allocator, &vk_info, &alloc_info, &handle, &allocation, out_info);
+        // bbport: tiered allocation (Vulkan::AllocateInTiers, unit tested): within budget, without
+        // the budget limit, then host memory for a device-local buffer that needs no device address
+        // (slower over PCIe, but the game goes on).
+        VmaAllocationCreateInfo no_budget = alloc_info;
+        no_budget.flags &= ~VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT;
+        VmaAllocationCreateInfo host = alloc_info;
+        host.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT;
+        host.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
+        const bool may_use_host = !device_address && type == MemoryType::DeviceLocal;
+        const auto outcome = Vulkan::AllocateInTiers<VkResult>(
+            VK_ERROR_OUT_OF_DEVICE_MEMORY,
+            {
+                [&] {
+                    return vmaCreateBuffer(allocator, &vk_info, &alloc_info, &handle, &allocation,
+                                           out_info);
+                },
+                [&] {
+                    return vmaCreateBuffer(allocator, &vk_info, &no_budget, &handle, &allocation,
+                                           out_info);
+                },
+                [&] {
+                    return may_use_host ? vmaCreateBuffer(allocator, &vk_info, &host, &handle,
+                                                          &allocation, out_info)
+                                        : VK_ERROR_OUT_OF_DEVICE_MEMORY;
+                },
+            });
+        const VkResult result = outcome.result;
+        if (outcome.tier > 0) {
+            LOG_WARNING(Render_Vulkan, "Buffer of {} KiB: allocation tier {} used ({})",
+                        create_info.size >> 10, outcome.tier + 1,
+                        result == VK_SUCCESS ? "ok" : "failed");
+        }
         ASSERT_MSG(result == VK_SUCCESS, "buffer allocation: {}",
                    vk::to_string(vk::Result{result}));
         buffer = handle;

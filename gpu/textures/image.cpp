@@ -2,6 +2,7 @@
 #include "textures/image.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <mutex>
@@ -14,6 +15,7 @@
 #include "bbport_toggles.h"
 #include "common/assert.h"
 #include "render/gcn_to_vk.h"
+#include "vulkan/alloc_tiers.h"
 #include "vulkan/instance.h"
 #include "render/runtime.h"
 
@@ -141,11 +143,34 @@ void HostImage::Create(const vk::ImageCreateInfo& create_info) {
         .flags = VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT | dedicated,
         .usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
     };
+    // bbport: tiered allocation (Vulkan::AllocateInTiers, unit tested): within the driver's budget,
+    // then without it (WITHIN_BUDGET refuses at ~80-90% of the heap although memory may remain).
+    VmaAllocationCreateInfo no_budget = alloc_ci;
+    no_budget.flags &= ~VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT;
     const VkImageCreateInfo vk_create_info = image_ci;
     VkImage handle{};
     VmaAllocationInfo alloc_info{};
-    const VkResult result =
-        vmaCreateImage(allocator, &vk_create_info, &alloc_ci, &handle, &allocation, &alloc_info);
+    const auto outcome = Vulkan::AllocateInTiers<VkResult>(
+        VK_ERROR_OUT_OF_DEVICE_MEMORY,
+        {
+            [&] {
+                return vmaCreateImage(allocator, &vk_create_info, &alloc_ci, &handle, &allocation,
+                                      &alloc_info);
+            },
+            [&] {
+                return vmaCreateImage(allocator, &vk_create_info, &no_budget, &handle, &allocation,
+                                      &alloc_info);
+            },
+        });
+    const VkResult result = outcome.result;
+    if (outcome.tier > 0) {
+        static std::atomic<u64> retries{0};
+        if (const u64 n = retries.fetch_add(1, std::memory_order_relaxed); (n & (n + 1)) == 0) {
+            LOG_WARNING(Render_Vulkan,
+                        "Image refused within the VRAM budget: allocated without it ({}) [{} times]",
+                        result == VK_SUCCESS ? "ok" : "failed", n + 1);
+        }
+    }
     ASSERT_MSG(result == VK_SUCCESS, "image allocation: {}", vk::to_string(vk::Result{result}));
     image = handle;
     size_bytes = alloc_info.size;
