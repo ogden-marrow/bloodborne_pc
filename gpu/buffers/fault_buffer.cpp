@@ -148,6 +148,8 @@ void FaultBuffer::ProcessFaultBuffer() {
         }
         faulted.ForEach([&](VAddr start, VAddr end) {
             ASSERT_MSG(end - start <= std::numeric_limits<u32>::max(), "fault range too large");
+            // Read by device address: the use tracking cannot see it, so pressure keeps its copy.
+            buffer_cache.PinBlocks(start, end - start);
             (void)buffer_cache.ObtainBuffer(start, u32(end - start), false);
         });
         area_ticks[area] = 0;

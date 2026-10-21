@@ -238,6 +238,9 @@ if (WIN32)
 endif()
 
 # Explicit test targets; neither launches the game nor needs a Vulkan device.
+add_executable(residency-policy-test EXCLUDE_FROM_ALL ../tests/test_residency_policy.cpp)
+target_compile_options(residency-policy-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+target_include_directories(residency-policy-test PRIVATE ..)
 add_executable(motion-history-test EXCLUDE_FROM_ALL ../tests/test_motion_history.cpp)
 target_compile_options(motion-history-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
 target_include_directories(motion-history-test PRIVATE ..)

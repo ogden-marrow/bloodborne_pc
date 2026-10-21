@@ -146,6 +146,10 @@ public:
     const std::vector<std::pair<unsigned long long, unsigned long long>>* precise_writes = nullptr;
 
     /// Finds a buffer for the specified region.
+    /// bbport: blocks a shader read through a device address while they were not resident (the
+    /// fault buffer). The use tracking cannot see such reads, so pressure never drops their VRAM
+    /// copies in the copies model (a 2 s idle window made the background flicker black).
+    void PinBlocks(VAddr addr, u64 size);
     [[nodiscard]] std::pair<const Buffer*, u64> ObtainBuffer(VAddr device_addr, u32 size,
                                                              bool is_written,
                                                              bool is_texel_buffer = false);
@@ -378,6 +382,9 @@ private:
     /// Arena residency memory from the 64 MiB blocks: the memory and the byte offset in it.
     /// `may_fail`: an empty memory when nothing can be allocated, instead of stopping.
     std::pair<vk::DeviceMemory, u64> AllocateResidency(u64 bytes, bool may_fail = false);
+    /// bbport: less than BB_VRAM_HEADROOM_MB (640) of the driver's live VRAM budget left. Optional
+    /// VRAM growth (the spare block) waits and the copies model drops cold copies (ProcessIdleBlocks).
+    bool VramTight();
     /// bbport: BbStats::residency_unused_bytes after the free list or the current block changed.
     void NoteResidencyUnused();
     /// bbport: idle VRAM blocks (see group_use).
@@ -392,10 +399,13 @@ private:
     /// bbport: the copies model (not in place): VRAM copies the GPU has not used for `idle_seconds`
     /// and holds no GPU-written data in leave VRAM (at most `limit` blocks; uploaded again when
     /// used). Returns how many left.
-    u64 EvictIdleCopies(u32 idle_seconds, u64 limit);
+    /// `respect_pins` false: blocks read by device address go too (an allocation failed).
+    u64 EvictIdleCopies(u32 idle_seconds, u64 limit, bool respect_pins = true);
     /// bbport: chunks without blocks for 5 s, their rebinds long done: back to the driver.
-    void FreeEmptyChunks(u32 now);
+    void FreeEmptyChunks(u32 now, bool tight = false, bool emergency = false);
     [[nodiscard]] static u32 VramIdleSeconds();
+    /// bbport: seconds a copy must be unused before pressure drops it (the copies model).
+    [[nodiscard]] static u32 OldModelEvictWindow();
     void DownloadMemory(const Buffer* arena, VAddr device_addr, u64 size);
 
     bool SynchronizeMemory(const Buffer* arena, VAddr device_addr, u32 size, bool is_written,
@@ -695,6 +705,9 @@ private:
     };
     std::unordered_map<VkDeviceMemory, ResidencyChunk> residency_chunks;
     u32 idle_scan_second = 0;
+    std::atomic<bool> vram_emergency{false}; ///< bbport: an allocation was refused (AllocateResidency)
+    IntervalList<> pinned_blocks;            ///< bbport: PinBlocks
+    std::mutex pinned_mutex;
     u32 last_evacuation = 0; ///< ProcessIdleBlocks: when a chunk was last emptied
     u32 block_size{};
     u32 block_shift{};
