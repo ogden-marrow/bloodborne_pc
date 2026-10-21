@@ -22,6 +22,7 @@
 #include "cp/command_processor.h"
 #include "buffers/buffer.h"
 #include "buffers/buffer_cache.h"
+#include "buffers/residency_policy.h"
 #include "memory/dirty_tracker.h"
 #include "render/pipeline.h"
 #include "vulkan/instance.h"
@@ -1585,8 +1586,11 @@ void BufferCache::EnsureResident(const Buffer* arena, u64 first_block, u64 last_
 
     // bbport: the copies model with VRAM short: copies unused for 2 s make room first (their
     // slots, block by block below) rather than a new chunk the driver may not have.
-    if (vram_blocks > free_slot_count && !GuestInPlace() && TextureCache::VramShort()) {
-        EvictIdleCopies(2, vram_blocks - free_slot_count);
+    // bbport: cold ones only (the pressure window, pins respected): 2 s dropped blocks the game
+    // needed again at once.
+    if (vram_blocks > free_slot_count && !GuestInPlace() &&
+        (TextureCache::VramShort() || VramTight())) {
+        EvictIdleCopies(OldModelEvictWindow(), vram_blocks - free_slot_count);
     }
     if (vram_blocks != 0) {
         // bbport: the slots of blocks that left VRAM first, block by block. A request of several
@@ -1620,7 +1624,12 @@ void BufferCache::EnsureResident(const Buffer* arena, u64 first_block, u64 last_
                 // bbport: VRAM full and no other memory the arena takes (the copies model on
                 // NVIDIA: the game stopped, #142): copies unused for a second make room, the
                 // blocks go into their slots; only what is left after that needs new memory.
-                EvictIdleCopies(1, vram_blocks);
+                // Last resort before the allocation has to succeed: pinned blocks go too (they are
+                // uploaded again on the next use; stopping the game is worse).
+                const u64 dropped = EvictIdleCopies(1, vram_blocks);
+                if (dropped < vram_blocks) {
+                    EvictIdleCopies(0, vram_blocks - dropped, false);
+                }
                 rest_ranges = into_slots(rest_ranges);
                 if (vram_blocks != 0) {
                     std::tie(memory, memory_offset) = AllocateResidency(vram_blocks << block_shift);
@@ -1667,6 +1676,30 @@ void BufferCache::EnsureResident(const Buffer* arena, u64 first_block, u64 last_
 
     staging.Flush();
     runtime.CopyBuffer(staging.buffer, bda_pagetable_buffer.get(), copies);
+}
+
+// bbport: less than 640 MiB of the driver's live budget left (a 4 GB GPU with the desktop and the
+// upscaler in it). The budget is the driver's now (it shrinks when the desktop or another app takes
+// VRAM), not the one taken at start; BB_VRAM_LIMIT_MB caps it (Instance). Not decided by vendor:
+// a card with room never gets here. BB_VRAM_HEADROOM_MB=N changes the 640.
+bool BufferCache::VramTight() {
+    if (!instance.CanReportMemoryUsage() || instance.IsIntegrated()) {
+        return false;
+    }
+    static const u64 headroom = [] {
+        const char* env = std::getenv("BB_VRAM_HEADROOM_MB");
+        return (env ? std::strtoull(env, nullptr, 10) : 640ull) << 20;
+    }();
+    const u64 budget = instance.GetDeviceMemoryBudgetNow();
+    const u64 used = instance.GetDeviceMemoryUsage();
+    const bool tight = ResidencyPolicy::Tight(used, budget, headroom);
+    static std::atomic<bool> reported{false};
+    if (tight && !reported.exchange(true)) {
+        std::printf("Guest memory: VRAM is tight: using %llu MiB of a %llu MiB budget; cold copies "
+                    "of the game's memory leave VRAM\n",
+                    (unsigned long long)(used >> 20), (unsigned long long)(budget >> 20));
+    }
+    return tight;
 }
 
 std::pair<vk::DeviceMemory, u64> BufferCache::AllocateResidency(u64 bytes, bool may_fail) {
@@ -1792,6 +1825,11 @@ std::pair<vk::DeviceMemory, u64> BufferCache::AllocateResidency(u64 bytes, bool 
         if (!memory) {
             memory = other_types();
         }
+        if (!memory) {
+            // bbport: the next ProcessIdleBlocks pass runs at once and gives back every cold copy
+            // (waiting here does not free anything the recording thread has not released).
+            vram_emergency.store(true, std::memory_order_relaxed);
+        }
         if (!memory && may_fail) {
             return {vk::DeviceMemory{}, 0}; // the caller makes room (EnsureResident)
         }
@@ -1822,7 +1860,8 @@ std::pair<vk::DeviceMemory, u64> BufferCache::AllocateResidency(u64 bytes, bool 
     const u64 offset = residency_used;
     residency_used += bytes;
     residency_chunks[static_cast<VkDeviceMemory>(residency_memory)].used += bytes;
-    if (!spare_residency.valid() && residency_used * 2 >= residency_size) {
+    // The spare block is only an optimization: not while VRAM is tight.
+    if (!spare_residency.valid() && residency_used * 2 >= residency_size && !VramTight()) {
         spare_residency = std::async(std::launch::async, allocate, ResidencyBlock);
     }
     NoteResidencyUnused();
@@ -1999,21 +2038,36 @@ void BufferCache::EvictVramBlock(u64 block) {
     bind_wait_tick = std::max(bind_wait_tick, scheduler.CurrentTick() - 1);
 }
 
-u64 BufferCache::EvictIdleCopies(u32 idle_seconds, u64 limit) {
+void BufferCache::PinBlocks(VAddr addr, u64 size) {
+    if (size == 0) {
+        return;
+    }
+    std::scoped_lock lock{pinned_mutex};
+    pinned_blocks.Add({addr >> block_shift, ((addr + size - 1) >> block_shift) + 1});
+}
+
+u64 BufferCache::EvictIdleCopies(u32 idle_seconds, u64 limit, bool respect_pins) {
     const u32 now = BbStats::coarse_second.load(std::memory_order_relaxed);
     std::vector<u64> idle;
-    for (const auto& range : resident_ranges) {
-        if (!residency_chunks.contains(static_cast<VkDeviceMemory>(range.memory))) {
-            continue;
-        }
-        for (u64 block = range.start; block < range.end && idle.size() < limit; ++block) {
-            if (now - group_use[(block << block_shift) >> USE_GROUP_BITS] >= idle_seconds &&
-                !IsRegionGpuModified(block << block_shift, block_size)) {
-                idle.push_back(block);
+    {
+        std::scoped_lock pin_lock{pinned_mutex};
+        for (const auto& range : resident_ranges) {
+            if (!residency_chunks.contains(static_cast<VkDeviceMemory>(range.memory))) {
+                continue;
             }
-        }
-        if (idle.size() >= limit) {
-            break;
+            for (u64 block = range.start; block < range.end && idle.size() < limit; ++block) {
+                const VAddr address = block << block_shift;
+                if (ResidencyPolicy::ColdEvictable(now, group_use[address >> USE_GROUP_BITS], idle_seconds,
+                                                   pinned_blocks.Contains(block),
+                                                   IsRegionGpuModified(address, block_size) ||
+                                                       gpu_modified_ranges.Intersects(address, block_size),
+                                                   respect_pins)) {
+                    idle.push_back(block);
+                }
+            }
+            if (idle.size() >= limit) {
+                break;
+            }
         }
     }
     for (const u64 block : idle) {
@@ -2025,12 +2079,35 @@ u64 BufferCache::EvictIdleCopies(u32 idle_seconds, u64 limit) {
     return idle.size();
 }
 
+u32 BufferCache::OldModelEvictWindow() {
+    // BB_OLD_MODEL_EVICT_WINDOW seconds (default 15): see ResidencyPolicy::DefaultEvictWindow.
+    // BB_OLD_MODEL_EVICT=0: the 5 s window this used to have under pressure.
+    static const u32 window = [] {
+        const char* off = std::getenv("BB_OLD_MODEL_EVICT");
+        if (off && off[0] == '0') {
+            return 5u;
+        }
+        const char* env = std::getenv("BB_OLD_MODEL_EVICT_WINDOW");
+        return env ? u32(std::strtoul(env, nullptr, 10)) : ResidencyPolicy::DefaultEvictWindow;
+    }();
+    return window;
+}
+
 void BufferCache::ProcessIdleBlocks() {
     const u32 now = BbStats::coarse_second.load(std::memory_order_relaxed);
-    if (now == idle_scan_second || VramIdleSeconds() == 0) {
+    // bbport: an allocation was refused (AllocateResidency): this pass runs at once, whatever the
+    // second, and the chunks it empties are freed now.
+    const bool emergency = vram_emergency.load(std::memory_order_relaxed);
+    if ((now == idle_scan_second && !emergency) || VramIdleSeconds() == 0) {
         return;
     }
     idle_scan_second = now;
+    if (emergency) {
+        vram_emergency.store(false, std::memory_order_relaxed);
+    }
+    // bbport: less than BB_VRAM_HEADROOM_MB of the live budget left: what is optional goes back
+    // sooner. Decided by the budget, never by the vendor (a card with room is never tight).
+    const bool tight = emergency || (!LayerMode() && VramTight());
     if (!GuestInPlace()) {
         // bbport: the copies model kept every block it ever copied to VRAM: on 4 GB cards VRAM
         // filled up area by area and the game stopped after an hour or two ("Failed to allocate
@@ -2040,12 +2117,24 @@ void BufferCache::ProcessIdleBlocks() {
         // BB_VRAM_IDLE_SECONDS set: on any card.
         static const bool small_vram =
             instance.GetTotalMemoryBudget() <= (8ull << 30) || std::getenv("BB_VRAM_IDLE_SECONDS");
-        if (TextureCache::VramShort()) {
-            EvictIdleCopies(5, ~u64{0});
+        // Under pressure only cold copies leave (OldModelEvictWindow, 15 s; not the ones read by
+        // device address, PinBlocks; not the ones holding GPU-written data): dropping the blocks
+        // the game is about to use again made the background flicker black.
+        if (TextureCache::VramShort() || tight) {
+            const u64 dropped = EvictIdleCopies(OldModelEvictWindow(), ~u64{0});
+            static std::atomic<u64> passes{0};
+            if (dropped != 0) {
+                if (const u64 n = passes.fetch_add(1, std::memory_order_relaxed); (n & (n + 1)) == 0) {
+                    std::printf("Guest memory: VRAM is tight: dropped %llu MiB of cold VRAM copies "
+                                "[%llu passes]\n",
+                                (unsigned long long)((dropped * block_size) >> 20),
+                                (unsigned long long)(n + 1));
+                }
+            }
         } else if (small_vram) {
             EvictIdleCopies(VramIdleSeconds(), ~u64{0});
         }
-        FreeEmptyChunks(now);
+        FreeEmptyChunks(now, tight, emergency);
         return;
     }
     if (LayerMode()) {
@@ -2055,14 +2144,17 @@ void BufferCache::ProcessIdleBlocks() {
     }
     // Blocks in VRAM whose 2 MiB were not bound for the idle time go back in place
     // (ProcessDemotions: only blocks of the game's direct memory without GPU-written data).
+    // With VRAM tight (bbport): after 2 s, and the chunks are emptied faster; else as before.
+    const u32 idle_limit = ResidencyPolicy::IdleLimit(tight, emergency, VramIdleSeconds());
     const u64 tick = scheduler.CurrentTick();
     for (const auto& range : resident_ranges) {
         if (!residency_chunks.contains(static_cast<VkDeviceMemory>(range.memory))) {
             continue; // in place
         }
         for (u64 block = range.start; block < range.end; ++block) {
-            if (now - group_use[(block << block_shift) >> USE_GROUP_BITS] >= VramIdleSeconds()) {
-                demotions_waiting.push_back({block, tick, false, true});
+            if (ResidencyPolicy::IdleLongEnough(now, group_use[(block << block_shift) >> USE_GROUP_BITS],
+                                                idle_limit)) {
+                demotions_waiting.push_back({block, tick, false, true, tight});
             }
         }
     }
@@ -2071,12 +2163,13 @@ void BufferCache::ProcessIdleBlocks() {
     // into fuller chunks (AllocateResidency), and the chunk empties. Free slots spread evenly
     // (half of 1.3 GiB) left no chunk empty. One chunk every 10 s, each once a minute at most
     // (blocks with GPU-written data stay).
-    if (free_slot_count * block_size >= 128_MB && now - last_evacuation >= 10) {
+    if ((tight || free_slot_count * block_size >= 128_MB) &&
+        (emergency || now - last_evacuation >= ResidencyPolicy::EvacuationInterval(tight, emergency))) {
         auto sparsest = residency_chunks.end();
         for (auto it = residency_chunks.begin(); it != residency_chunks.end(); ++it) {
             const ResidencyChunk& chunk = it->second;
             if (it->first == static_cast<VkDeviceMemory>(residency_memory) || chunk.used == 0 ||
-                now - chunk.evacuated_second < 60) {
+                (!emergency && now - chunk.evacuated_second < ResidencyPolicy::EvacuationCooldown(tight, emergency))) {
                 continue;
             }
             if (sparsest == residency_chunks.end() || chunk.used < sparsest->second.used) {
@@ -2087,7 +2180,7 @@ void BufferCache::ProcessIdleBlocks() {
             sparsest == residency_chunks.end()
                 ? 0
                 : (free_slot_count - sparsest->second.free_offsets.size()) * block_size;
-        if (sparsest != residency_chunks.end() && sparsest->second.used <= free_elsewhere) {
+        if (sparsest != residency_chunks.end() && (tight || sparsest->second.used <= free_elsewhere)) {
             sparsest->second.evacuated_second = now;
             last_evacuation = now;
             BbStats::evacuations.fetch_add(1, std::memory_order_relaxed);
@@ -2101,16 +2194,17 @@ void BufferCache::ProcessIdleBlocks() {
             }
         }
     }
-    FreeEmptyChunks(now);
+    FreeEmptyChunks(now, tight, emergency);
 }
 
-void BufferCache::FreeEmptyChunks(u32 now) {
+void BufferCache::FreeEmptyChunks(u32 now, bool tight, bool emergency) {
     // Chunks without blocks for 5 s, the rebinds away from them long done: back to the driver.
     for (auto it = residency_chunks.begin(); it != residency_chunks.end();) {
         const ResidencyChunk& chunk = it->second;
         const VkDeviceMemory memory = it->first;
         if (chunk.used != 0 || memory == static_cast<VkDeviceMemory>(residency_memory) ||
-            now - chunk.empty_second < 5 || !pending_binds.empty() ||
+            now - chunk.empty_second < ResidencyPolicy::EmptyChunkDelay(tight, emergency) ||
+            !pending_binds.empty() ||
             !scheduler.GetWorkSemaphore()->IsFree(chunk.empty_tick + 1)) {
             ++it;
             continue;
